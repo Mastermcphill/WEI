@@ -1,0 +1,15 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light dark;
+}
+
+body {
+  @apply bg-light-bg-0 text-light-text-primary dark:bg-dark-bg-0 dark:text-dark-text-primary font-body;
+}
+
+h1, h2, h3, h4, h5, h6 {
+  @apply font-display;
+}

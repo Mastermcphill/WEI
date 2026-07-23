@@ -1,0 +1,997 @@
+// WEI — Prisma schema
+// Maps directly to WEI_FOUNDATION/Volume-3-Technical/Volume-3-Technical-Architecture.md §2
+// Do not add speculative fields here without a corresponding Volume 1/2/3 entry (Vol.0 §14 data minimization).
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Identity & Accounts (Vol.3 §2 "Identity & Accounts")
+// ─────────────────────────────────────────────────────────────
+
+enum AccountType {
+  individual
+  ngo
+  company
+  government
+  foundation
+  university
+  investor
+  marketplace_partner
+}
+
+enum IdentityVerificationStatus {
+  unverified
+  pending
+  verified
+  rejected
+}
+
+model Account {
+  id                         String                     @id @default(uuid())
+  accountType                AccountType                @map("account_type")
+  identityVerificationStatus IdentityVerificationStatus @default(unverified) @map("identity_verification_status")
+  legalNameEncrypted         String?                    @map("legal_name_encrypted") // backend-only, encrypted at rest, never rendered (Vol.0 §3)
+  displayName                String                     @map("display_name")
+  photoUrl                   String?                    @map("photo_url")
+  generalLocation            String?                    @map("general_location")
+
+  // Registration field per Volume 1.2 §1 — private, never rendered on any profile (same
+  // discipline as legalNameEncrypted). Its only consumer is the Risk Engine's shared-DOB
+  // detector (Volume 1.2 §2) — do not add a public "age" display field derived from this
+  // without a separate WEI_FOUNDATION decision, since that's a different privacy question.
+  dateOfBirth DateTime? @map("date_of_birth")
+
+  // Leaderboard opt-in (Volume 1.1 §8) — "a separate switch from 'Named', since someone can be
+  // named on a receipt without wanting to be ranked." Gates whether LeaderboardService ever
+  // creates a LeaderboardEntry for this account; does NOT itself flip is_discoverable — entry
+  // *existence* does that (see docs/is_discoverable.sql's leaderboard branch).
+  leaderboardOptIn Boolean @default(false) @map("leaderboard_opt_in")
+
+  // A second, narrower opt-in specifically for showing the contributed amount next to a
+  // leaderboard rank (Volume 1.1 §12 matrix: "Total contributed ... Rank + amount if opted in").
+  // Defaults false — being ranked doesn't imply being comfortable with the amount being public.
+  leaderboardShowAmount Boolean @default(false) @map("leaderboard_show_amount")
+
+  // is_discoverable is NEVER written from application code. It is a generated/trigger-maintained
+  // column at the database layer (see docs/is_discoverable.sql) per Vol.3 §4. The Prisma field
+  // below is read-only from the app's perspective — mapped but excluded from create/update input
+  // types by convention; enforce this in code review, not just here.
+  isDiscoverable Boolean @default(false) @map("is_discoverable")
+
+  reputation Reputation?
+  credential Credential?
+
+  cases                Case[]
+  contributions        Contribution[]
+  coopMemberships      CoopMembership[]
+  coopCompletionRecord CoopCompletionRecord?
+  verificationsGiven   VerificationRecord[]      @relation("VerifierAccount")
+  fraudReportsFiled    FraudReport[]              @relation("ReporterAccount")
+
+  opportunityCampaignsAsPartner OpportunityCampaign[]
+  opportunityApplications       OpportunityApplication[]
+
+  notifications           Notification[]
+  notificationPreferences NotificationPreference[]
+
+  circlesOwned      Circle[]           @relation("CircleOwner")
+  circleMemberships CircleMembership[]
+  leaderboardEntries LeaderboardEntry[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at") // soft-delete only, never hard-deleted (Vol.0 §10)
+
+  @@map("accounts")
+}
+
+// Auth secrets, deliberately not on Account itself (Vol.0 §3: identity/verification data is
+// never rendered on any profile, public or private — keeping login credentials in a separate
+// table makes that impossible to violate by accident via a careless `select: { ... }`).
+// Login model (email + password + PIN) is now a real WEI_FOUNDATION decision, not just an
+// engineering default — Volume 1.2 §1, Decision Register WEI-DEC-0001.
+model Credential {
+  id           String  @id @default(uuid())
+  accountId    String  @unique @map("account_id")
+  account      Account @relation(fields: [accountId], references: [id])
+  email        String? @unique
+  phoneE164    String? @unique @map("phone_e164")
+  passwordHash String  @map("password_hash")
+
+  // 4-digit PIN, bcrypt-hashed same as passwordHash. Nullable because it's set during a
+  // dedicated onboarding step, not necessarily at the exact instant of registration — an
+  // account without one cannot pass PinGuard on any sensitive action until it sets one
+  // (Volume 1.2 §1's two-tier friction model: browsing needs no PIN, acting does).
+  pinHash String? @map("pin_hash")
+
+  // Nullable — most accounts are not admins. Values are validated against @wei/contracts'
+  // ADMIN_ROLES at the application layer (AdminGuard), not by a Prisma enum, so adding a role
+  // later (Volume 3 §10: "revisit before Phase 2 if the team expands") is a one-line change in
+  // packages/contracts/src/roles.ts rather than a migration.
+  adminRole String? @map("admin_role")
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("credentials")
+}
+
+// Real-time-revocable session, keyed by JWT `sid` claim — pattern adapted from a prior project's
+// session-revocation design (same author). A stock stateless JWT strategy can't invalidate a
+// token before its expiry; checking this row on every request means logout/"sign out other
+// devices"/a compromised-token response actually take effect immediately instead of waiting out
+// the token's TTL. `rotatedTo` supports refresh-token rotation (a session that issued a new
+// token points at its replacement rather than just going stale) — rotation itself isn't wired up
+// yet (see auth module README), but the field exists so adding it later doesn't need a migration.
+model RefreshSession {
+  id         String    @id @default(uuid())
+  accountId  String    @map("account_id")
+  expiresAt  DateTime  @map("expires_at")
+  revokedAt  DateTime? @map("revoked_at")
+  rotatedTo  String?   @map("rotated_to")
+
+  // Client-supplied device identifier (x-wei-device-id header, set at login/register — see
+  // auth.service.ts). Nullable because a client that doesn't send one shouldn't be blocked from
+  // logging in; it just can't participate in the Risk Engine's shared-device detector (Volume
+  // 1.2 §2) for that session. Never a hardware serial or anything invasive — whatever
+  // client-generated opaque id the mobile/web app persists locally is sufficient.
+  deviceId String? @map("device_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([accountId])
+  @@index([deviceId])
+  @@map("refresh_sessions")
+}
+
+enum ReputationBand {
+  new
+  building
+  trusted
+  exemplary
+}
+
+model Reputation {
+  id        String   @id @default(uuid())
+  accountId String   @unique @map("account_id")
+  account   Account  @relation(fields: [accountId], references: [id])
+
+  integrity     Int @default(0)
+  reliability   Int @default(0)
+  consistency   Int @default(0)
+  transparency  Int @default(0)
+  participation Int @default(0)
+  accuracy      Int @default(0)
+
+  // Published as a band, never the raw composite score (Vol.2 Part B, Vol.4 component rule).
+  compositeBand ReputationBand @default(new) @map("composite_band")
+
+  events ReputationEvent[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("reputations")
+}
+
+model ReputationEvent {
+  id           String     @id @default(uuid())
+  reputationId String     @map("reputation_id")
+  reputation   Reputation @relation(fields: [reputationId], references: [id])
+
+  delta       Json     // { integrity: +1, ... } — component deltas, not just a final number
+  reason      String
+  reversible  Boolean  @default(true) // reversed automatically if the triggering decision is overturned on appeal (Vol.2 Part C)
+  reversedAt  DateTime? @map("reversed_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("reputation_events")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Cases & Funding Lanes (Vol.3 §2 "Cases & Funding Lanes")
+// ─────────────────────────────────────────────────────────────
+
+enum LaneName {
+  medical
+  education
+  housing
+  food
+  business
+  agriculture
+  emergency
+  innovation
+  everyday
+  community
+}
+
+model FundingLane {
+  id                     String   @id @default(uuid())
+  name                   LaneName @unique
+  // Launch-sequencing switch — Vol.0 "design whole, release lanes progressively", Vol.5 §4 phase gating.
+  isReleased             Boolean  @default(false) @map("is_released")
+  eligibilityRulesRef    String?  @map("eligibility_rules_ref")
+  verificationTierDefault VerificationTier? @map("verification_tier_default")
+
+  cases        Case[]
+  leaderboards Leaderboard[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("funding_lanes")
+}
+
+enum VerificationTier {
+  T1_institution
+  T2_internal
+  T3_community
+  T4_innovation
+}
+
+enum CaseStatus {
+  draft
+  pending_verification
+  verified
+  funding_open
+  funded
+  closed
+  expired
+  withdrawn
+  fraud_flagged
+}
+
+enum PriorityBand {
+  standard
+  in_review
+  high
+}
+
+model Case {
+  id            String           @id @default(uuid())
+  accountId     String           @map("account_id") // requester
+  account       Account          @relation(fields: [accountId], references: [id])
+  laneId        String           @map("lane_id")
+  lane          FundingLane      @relation(fields: [laneId], references: [id])
+
+  status           CaseStatus       @default(draft)
+  verificationTier VerificationTier @map("verification_tier")
+  institutionId    String?          @map("institution_id")
+  institution      Institution?     @relation(fields: [institutionId], references: [id])
+
+  // Structured story fields — Vol.1 §6, deliberately not a single free-text blob.
+  storySituation String @map("story_situation")
+  storyNeed      String @map("story_need")
+  storyAfter     String @map("story_after")
+  storyAboutMe   String? @map("story_about_me")
+
+  goalAmount   Decimal @map("goal_amount") @db.Decimal(14, 2)
+  raisedAmount Decimal @default(0) @map("raised_amount") @db.Decimal(14, 2)
+  currency     String  @default("NGN")
+
+  urgencyFlag Boolean @default(false) @map("urgency_flag") // Emergency lane only
+
+  // Computed, never a raw score (Vol.2 Part B). Written only by the priority-band worker, never
+  // directly by a user-facing endpoint.
+  priorityBand PriorityBand @default(standard) @map("priority_band")
+
+  // Drives is_discoverable expiry when the case closes (Vol.0 §7). Set by the same
+  // trigger/worker that flips is_discoverable, not by the API layer directly.
+  discoverableUntil DateTime? @map("discoverable_until")
+
+  // Which funding-percentage milestones (Volume 1.1 §16 "Milestone celebrations") have already
+  // triggered a notification — dedup guard so repeated contributions after a milestone don't
+  // re-fire it. Written only by FundingService.recordContribution.
+  milestonesFired Int[] @default([]) @map("milestones_fired")
+
+  updates             CaseUpdate[]
+  verificationRecords VerificationRecord[]
+  fraudReports        FraudReport[]
+  contributions       Contribution[]
+  payouts             Payout[]
+
+  createdAt DateTime  @default(now()) @map("created_at")
+  updatedAt DateTime  @updatedAt @map("updated_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  @@index([laneId, status])
+  @@map("cases")
+}
+
+model CaseUpdate {
+  id       String   @id @default(uuid())
+  caseId   String   @map("case_id")
+  case     Case     @relation(fields: [caseId], references: [id])
+  text     String
+  photoUrl String?  @map("photo_url")
+  postedAt DateTime @default(now()) @map("posted_at")
+
+  @@map("case_updates")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Verification & Institutions (Vol.3 §2 "Verification & Institutions")
+// ─────────────────────────────────────────────────────────────
+
+enum InstitutionType {
+  hospital
+  school
+  supplier
+  government_agency
+}
+
+model Institution {
+  id                     String          @id @default(uuid())
+  name                   String
+  type                   InstitutionType
+  verifiedPayoutAccountId String?        @map("verified_payout_account_id")
+  verifiedPayoutAccount  ProcessorSubAccount? @relation(fields: [verifiedPayoutAccountId], references: [id])
+  contactRef             String?         @map("contact_ref")
+  disputeContactRef      String?         @map("dispute_contact_ref")
+
+  cases Case[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("institutions")
+}
+
+model VerificationRecord {
+  id     String @id @default(uuid())
+  caseId String @map("case_id")
+  case   Case   @relation(fields: [caseId], references: [id])
+
+  tier VerificationTier
+
+  // Verifier is either an Account (T2/T3 human reviewer/community verifier) or an Institution (T1).
+  verifierAccountId String?  @map("verifier_account_id")
+  verifierAccount   Account? @relation("VerifierAccount", fields: [verifierAccountId], references: [id])
+  verifierInstitutionRef String? @map("verifier_institution_ref")
+
+  decision  String // approved | rejected | needs_more_info
+  reasoning String
+  decidedAt DateTime @default(now()) @map("decided_at")
+
+  // Hard block guardrail for T3 (Vol.2 Part A).
+  conflictOfInterestCheckPassed Boolean @default(true) @map("conflict_of_interest_check_passed")
+
+  @@map("verification_records")
+}
+
+enum FraudReportStatus {
+  open
+  reviewing
+  confirmed
+  dismissed
+}
+
+model FraudReport {
+  id       String            @id @default(uuid())
+  caseId   String            @map("case_id")
+  case     Case              @relation(fields: [caseId], references: [id])
+  reportedBy String          @map("reported_by")
+  reporter Account            @relation("ReporterAccount", fields: [reportedBy], references: [id])
+  reason   String
+  status   FraudReportStatus @default(open)
+
+  reviewerId        String?  @map("reviewer_id")
+  decisionReasoning String?  @map("decision_reasoning")
+  decidedAt         DateTime? @map("decided_at")
+
+  appeals Appeal[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("fraud_reports")
+}
+
+enum AppealSubjectType {
+  case
+  account
+}
+
+model Appeal {
+  id               String            @id @default(uuid())
+  subjectType      AppealSubjectType @map("subject_type")
+  subjectId        String            @map("subject_id")
+  originalDecisionId String          @map("original_decision_id")
+
+  fraudReportId String?      @map("fraud_report_id")
+  fraudReport   FraudReport? @relation(fields: [fraudReportId], references: [id])
+
+  // MUST differ from the original decision's reviewer (Vol.2 Part C) — enforce in service logic,
+  // not just intent: reject at the application layer if reviewerId === original decision reviewer.
+  reviewerId String @map("reviewer_id")
+
+  outcome   String? // upheld | overturned
+  decidedAt DateTime? @map("decided_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("appeals")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Funding & Payments (Vol.3 §2 "Funding & Payments")
+// ─────────────────────────────────────────────────────────────
+
+enum ContributionTargetType {
+  case
+  category_fund
+  coop_pool
+  auction
+}
+
+enum VisibilityChoice {
+  anonymous
+  named
+  public_champion
+}
+
+model Contribution {
+  id                    String                 @id @default(uuid())
+  contributorAccountId  String?                @map("contributor_account_id") // nullable if anonymous
+  contributor           Account?               @relation(fields: [contributorAccountId], references: [id])
+
+  targetType ContributionTargetType @map("target_type")
+  targetId   String                 @map("target_id")
+  caseId     String?                @map("case_id") // set only when targetType = case, for FK/query convenience
+  case       Case?                  @relation(fields: [caseId], references: [id])
+
+  amount           Decimal          @db.Decimal(14, 2)
+  visibilityChoice VisibilityChoice @default(anonymous) @map("visibility_choice")
+
+  // Never a WEI-held balance (Vol.0 §12) — this is the processor's transaction reference, the only
+  // place a Contribution "touches" money from WEI's perspective.
+  processorTransactionRef String @unique @map("processor_transaction_ref")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([targetType, targetId])
+  @@map("contributions")
+}
+
+enum ProcessorSubAccountOwnerType {
+  institution
+  marketplace_partner
+  coop_pool_cycle
+}
+
+model ProcessorSubAccount {
+  id          String                       @id @default(uuid())
+  ownerType   ProcessorSubAccountOwnerType @map("owner_type")
+  processorRef String                      @unique @map("processor_ref") // Korapay sub-account/split reference
+
+  institutions Institution[]
+  payouts      Payout[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("processor_sub_accounts")
+}
+
+enum PayoutDestinationType {
+  institution
+  marketplace_partner
+  recipient_bank
+}
+
+model Payout {
+  id               String                @id @default(uuid())
+  fromSubAccountId String                @map("from_sub_account_id")
+  fromSubAccount   ProcessorSubAccount   @relation(fields: [fromSubAccountId], references: [id])
+  toType           PayoutDestinationType @map("to_type")
+  toRef            String                @map("to_ref") // institution id / marketplace partner id / bank account ref
+
+  // Which Case this payout fulfilled, when toType = recipient_bank (a direct-to-beneficiary
+  // release). Nullable because institution/marketplace_partner payouts aren't case-scoped in the
+  // same way. Added specifically so the Risk Engine's shared-payout-destination detector (Volume
+  // 1.2 §2) has a real accountId to group by — without this, "same bank destination across
+  // accounts" had no way to identify which account each payout belonged to.
+  caseId String? @map("case_id")
+  case   Case?   @relation(fields: [caseId], references: [id])
+
+  amount     Decimal  @db.Decimal(14, 2)
+  executedAt DateTime @default(now()) @map("executed_at")
+  auditRef   String   @map("audit_ref")
+
+  @@map("payouts")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Co-op Pools (Vol.3 §2 "Co-op Pools", Vol.1 §17)
+// ─────────────────────────────────────────────────────────────
+
+model CoopPool {
+  id                String   @id @default(uuid())
+  category          String
+  priceTier         String   @map("price_tier")
+  targetCycleLength Int      @map("target_cycle_length") // weeks
+
+  // Set once at pool formation, immutable thereafter (Vol.1 §17 "Turn order").
+  memberOrderLocked Boolean  @default(false) @map("member_order_locked")
+
+  memberships CoopMembership[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("coop_pools")
+}
+
+enum CoopMembershipStatus {
+  active
+  eligible_for_item
+  received
+  dropped
+  standby
+}
+
+model CoopMembership {
+  id            String   @id @default(uuid())
+  poolId        String   @map("pool_id")
+  pool          CoopPool @relation(fields: [poolId], references: [id])
+  accountId     String   @map("account_id")
+  account       Account  @relation(fields: [accountId], references: [id])
+
+  turnPosition  Int      @map("turn_position")
+  paidInAmount  Decimal  @default(0) @map("paid_in_amount") @db.Decimal(14, 2)
+  paidInPct     Decimal  @default(0) @map("paid_in_pct") @db.Decimal(5, 2)
+
+  status CoopMembershipStatus @default(active)
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([poolId, accountId])
+  @@map("coop_memberships")
+}
+
+model CoopCompletionRecord {
+  accountId        String  @id @map("account_id")
+  account          Account @relation(fields: [accountId], references: [id])
+  cyclesCompleted  Int     @default(0) @map("cycles_completed")
+  onScheduleCount  Int     @default(0) @map("on_schedule_count")
+  defaultedCount   Int     @default(0) @map("defaulted_count")
+
+  // Visible to self + current/prospective pool members only (Vol.1 §17) — enforce at the query
+  // layer (service method requires a pool-membership context), never platform-wide.
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("coop_completion_records")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Circles & Leaderboards (Vol.1.1 §10) — closes the "add Leaderboard/LeaderboardEntry/Circle/
+// CircleMembership models before wiring the leaderboard branch" note that's been sitting in
+// docs/is_discoverable.sql since the very first backend session.
+// ─────────────────────────────────────────────────────────────
+
+// A church group, alumni association, or company staff group whose combined giving ranks as a
+// unit (Vol.1.1 §10). Membership itself is the leaderboard opt-in for Circle activity — no
+// separate toggle, unlike the individual leaderboardOptIn above.
+model Circle {
+  id             String  @id @default(uuid())
+  name           String
+  ownerAccountId String  @map("owner_account_id")
+  owner          Account @relation("CircleOwner", fields: [ownerAccountId], references: [id])
+
+  memberships CircleMembership[]
+  leaderboardEntries LeaderboardEntry[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("circles")
+}
+
+model CircleMembership {
+  id        String  @id @default(uuid())
+  circleId  String  @map("circle_id")
+  circle    Circle  @relation(fields: [circleId], references: [id])
+  accountId String  @map("account_id")
+  account   Account @relation(fields: [accountId], references: [id])
+
+  joinedAt DateTime @default(now()) @map("joined_at")
+
+  @@unique([circleId, accountId])
+  @@map("circle_memberships")
+}
+
+enum LeaderboardKind {
+  category_monthly       // entries = Account, ranked by giving to one FundingLane in one month
+  recognition_wall       // entries = Account, opt-in, all-time (periodStart null)
+  circle_monthly         // entries = Circle, ranked by combined member giving in one month
+}
+
+// One row per computed leaderboard instance (one lane+month, or the single all-time Recognition
+// Wall). Recomputed by LeaderboardService — never partially updated; a recompute replaces all of
+// a leaderboard's entries in one transaction, so there's never a moment with stale ranks mixed
+// with fresh ones.
+model Leaderboard {
+  id          String          @id @default(uuid())
+  kind        LeaderboardKind
+  laneId      String?         @map("lane_id") // set for category_monthly
+  lane        FundingLane?    @relation(fields: [laneId], references: [id])
+  periodStart DateTime?       @map("period_start") // null = all-time (Recognition Wall)
+
+  // Flips false when a period closes or (Recognition Wall) the founder decides to retire it.
+  // docs/is_discoverable.sql's UPDATE trigger on this column recomputes is_discoverable for
+  // every implicated account/circle-member — this is the mechanism behind Vol.1.1 §10's "opting
+  // out removes future ranking and re-hides the profile going forward."
+  isActive Boolean @default(true) @map("is_active")
+
+  entries LeaderboardEntry[]
+
+  createdAt  DateTime  @default(now()) @map("created_at")
+  computedAt DateTime? @map("computed_at")
+
+  // NULLs are distinct in a Postgres unique constraint, so this doesn't perfectly prevent two
+  // Recognition Wall rows (both laneId and periodStart null) — LeaderboardService.getOrCreate*
+  // is the real guard against duplicates; this constraint just catches the common case.
+  @@unique([kind, laneId, periodStart])
+  @@map("leaderboards")
+}
+
+model LeaderboardEntry {
+  id            String      @id @default(uuid())
+  leaderboardId String      @map("leaderboard_id")
+  leaderboard   Leaderboard @relation(fields: [leaderboardId], references: [id])
+
+  // Exactly one of these is set, matching the parent Leaderboard.kind — category_monthly and
+  // recognition_wall entries set accountId; circle_monthly entries set circleId. Not modeled as
+  // two separate tables because the rank/amount/displayAmount shape is identical either way.
+  accountId String? @map("account_id")
+  account   Account? @relation(fields: [accountId], references: [id])
+  circleId  String? @map("circle_id")
+  circle    Circle? @relation(fields: [circleId], references: [id])
+
+  rank         Int
+  totalAmount  Decimal @map("total_amount") @db.Decimal(14, 2)
+
+  // Snapshot of Account.leaderboardShowAmount (or, for a circle entry, whether ALL current
+  // members had it set) at compute time — a later preference change doesn't silently rewrite a
+  // rank that's already been shown to people (Vol.0 §10 "no hidden decisions" applies to what a
+  // viewer already saw, not just what's computed going forward).
+  displayAmount Boolean @default(false) @map("display_amount")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@unique([leaderboardId, accountId])
+  @@unique([leaderboardId, circleId])
+  @@index([accountId])
+  @@index([circleId])
+  @@map("leaderboard_entries")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Trust Ledger (Vol.3 §2 — public aggregates, unconditional transparency)
+// ─────────────────────────────────────────────────────────────
+
+model TrustLedgerSnapshot {
+  id                    String   @id @default(uuid())
+  period                DateTime // period start, e.g. first-of-month
+  totalMembers          Int      @map("total_members")
+  activeSeekersCount    Int      @map("active_seekers_count")
+  verifiedNgoCount      Int      @map("verified_ngo_count")
+  fundedThisPeriod      Decimal  @map("funded_this_period") @db.Decimal(16, 2)
+  casesResolvedCumulative Int    @map("cases_resolved_cumulative")
+  adRevenue             Decimal  @map("ad_revenue") @db.Decimal(16, 2)
+  // WEI Impact Fund balance (Vol.1.2 §9) — 50% of adRevenue, auto-split at the moment ad revenue
+  // is recorded (see ImpactFundEntry below). A distinct field, not derived from adRevenue at
+  // snapshot time, so this table stays a pure projection even if the split rate ever changes.
+  impactFundBalance     Decimal  @default(0) @map("impact_fund_balance") @db.Decimal(16, 2)
+  allocationBreakdown   Json     @map("allocation_breakdown")
+
+  // Computed nightly from the event log; NEVER hand-edited (Vol.0 §10). Do not add an update
+  // endpoint for this model — only an insert-from-projection worker.
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("trust_ledger_snapshots")
+}
+
+// ─────────────────────────────────────────────────────────────
+// WEI Impact Fund (Vol.1.2 §9) — Article IV: committed, never a flexible internal budget line
+// ─────────────────────────────────────────────────────────────
+
+// Minimal B2B ad-revenue record — the Advertising System itself (Vol.1.1 §15 / Vol.1.2 §4
+// Partner Campaigns) isn't built yet, but the 50/50 split rule needs somewhere real to attach
+// to. Ordinary business invoicing, unrelated to user funds (Vol.5 §1) — this table is
+// deliberately NOT a Contribution/Payout, since ad revenue never touches donor money at all.
+model AdRevenueEntry {
+  id          String   @id @default(uuid())
+  advertiserRef String @map("advertiser_ref") // Organization account id or external advertiser reference
+  amount      Decimal  @db.Decimal(14, 2)
+  description String?
+  recordedAt  DateTime @default(now()) @map("recorded_at")
+
+  impactFundEntry ImpactFundEntry?
+
+  @@map("ad_revenue_entries")
+}
+
+// One row per AdRevenueEntry, created in the same transaction as the entry itself — the split
+// is not a batch job, it's atomic with recording the revenue (Article IV: committed the moment
+// ad revenue is recorded, per Vol.5 §8).
+model ImpactFundEntry {
+  id               String         @id @default(uuid())
+  adRevenueEntryId String         @unique @map("ad_revenue_entry_id")
+  adRevenueEntry   AdRevenueEntry @relation(fields: [adRevenueEntryId], references: [id])
+  amount           Decimal        @db.Decimal(14, 2) // always exactly 50% of the linked AdRevenueEntry.amount
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("impact_fund_entries")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Opportunity Hub (Vol.1.2 §8) — replaces the Auctions subsection of Vol.1.1 §17, WEI-DEC-0003
+// ─────────────────────────────────────────────────────────────
+
+enum OpportunityCategory {
+  scholarship
+  phone
+  laptop
+  tv
+  generator
+  solar_kit
+  business_equipment
+  training
+  job
+  internship
+  mentorship
+  healthcare
+  agricultural_equipment
+}
+
+enum SelectionMethod {
+  community_choice
+  partner_choice
+  hybrid
+  random_draw
+}
+
+enum OpportunityCampaignStatus {
+  draft
+  open
+  selecting
+  closed
+  cancelled
+}
+
+model OpportunityCampaign {
+  id          String                    @id @default(uuid())
+  partnerAccountId String               @map("partner_account_id") // an Organization/Institution/Government account
+  partner     Account                   @relation(fields: [partnerAccountId], references: [id])
+  category    OpportunityCategory
+  title       String
+  description String
+  selectionMethod SelectionMethod       @map("selection_method")
+  status      OpportunityCampaignStatus @default(draft)
+  slotsAvailable Int                    @map("slots_available")
+
+  applications OpportunityApplication[]
+
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@map("opportunity_campaigns")
+}
+
+enum OpportunityApplicationStatus {
+  submitted
+  under_review
+  selected
+  not_selected
+  withdrawn
+}
+
+model OpportunityApplication {
+  id           String              @id @default(uuid())
+  campaignId   String              @map("campaign_id")
+  campaign     OpportunityCampaign @relation(fields: [campaignId], references: [id])
+  accountId    String              @map("account_id")
+  account      Account             @relation(fields: [accountId], references: [id])
+
+  status OpportunityApplicationStatus @default(submitted)
+
+  // Eligibility snapshot, taken at application time — never re-derived later, so a later change
+  // in someone's Trust Engine standing can't retroactively invalidate an application already in
+  // flight. See OpportunityHubService.checkEligibility (apps/api) for how this is computed; the
+  // fields below are its recorded output, not live-queried at selection time.
+  //
+  // Random Draw guardrail (WEI-DEC-0003, Article IX — LOCKED): hasNonMonetaryEligibilityPath
+  // must be independently true (volunteering / account tenure / referrals / completed
+  // Need-Help-helper history) for an application to be eligible for a `random_draw` campaign.
+  // coopPoolParticipationScore may be recorded and displayed but must NEVER be the sole or
+  // dominant factor the eligibility check accepts — enforced in the service layer, not just
+  // documented here.
+  hasNonMonetaryEligibilityPath Boolean  @default(false) @map("has_non_monetary_eligibility_path")
+  nonMonetaryEligibilityReasons Json     @map("non_monetary_eligibility_reasons") // e.g. ["volunteering", "account_tenure"]
+  coopPoolParticipationScore    Decimal? @map("coop_pool_participation_score") @db.Decimal(5, 2)
+
+  submittedAt DateTime  @default(now()) @map("submitted_at")
+  decidedAt   DateTime? @map("decided_at")
+
+  @@unique([campaignId, accountId])
+  @@map("opportunity_applications")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Decision Register (Vol.2 Part F) — append-only, platform-wide, not Volume/module-scoped
+// ─────────────────────────────────────────────────────────────
+
+enum DecisionTier {
+  tier_1_founder
+  tier_2_ethics_review
+  tier_3_community_affecting
+}
+
+enum DecisionStatus {
+  approved
+  approved_with_guardrail
+  superseded
+}
+
+// Insert-only at the DB grant level, same discipline as DomainEvent (docs/is_discoverable.sql
+// §4 pattern) — revisiting a decision creates a NEW row referencing this one via
+// supersededByDecisionId, never an UPDATE. Seeded with WEI-DEC-0001 through WEI-DEC-0005 in
+// prisma/seed.ts, matching Volume 2 Part F verbatim.
+model FounderDecision {
+  id          String          @id // e.g. "WEI-DEC-0001" — human-readable, not a uuid, since it's cited by humans in prose
+  title       String
+  status      DecisionStatus
+  tier        DecisionTier
+  decision    String          @db.Text // the actual founder ruling, plain text
+  background  String?         @db.Text
+  problemSolved String?       @map("problem_solved") @db.Text
+  alternativesConsidered String? @map("alternatives_considered") @db.Text
+  reasonAlternativesRejected String? @map("reason_alternatives_rejected") @db.Text
+  affectedModules String[]    @map("affected_modules") // e.g. ["Volume 1.2 §1", "Volume 3 (Auth)"]
+  futureReviewCriteria String? @map("future_review_criteria") @db.Text
+
+  supersededByDecisionId String? @map("superseded_by_decision_id")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@map("founder_decisions")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Risk Engine (Vol.1.2 §2) — detection-only. A RiskFlag is a signal for human review, never an
+// automatic ban, suspension, or trust/ranking/payment mutation (Article VI, "every moderation
+// decision must be reviewable" — there is no decision to review if the system already acted).
+// ─────────────────────────────────────────────────────────────
+
+enum RiskSignalType {
+  shared_device       // multiple accounts authenticating from the same client-supplied device id
+  name_similarity     // display names across accounts below an edit-distance threshold
+  shared_date_of_birth
+  shared_payout_destination // multiple case-owner accounts' payouts routed to the same bank destination
+}
+
+enum RiskSeverity {
+  low
+  medium
+  high
+  critical
+}
+
+enum RiskFlagStatus {
+  open
+  in_review
+  confirmed
+  dismissed
+}
+
+model RiskFlag {
+  id       String         @id @default(uuid())
+  type     RiskSignalType
+  severity RiskSeverity
+
+  // Postgres text array of Account ids implicated by this signal — deliberately not a join
+  // table, since a flag's membership is a snapshot of what the detector saw at sweep time, not
+  // a live relation that should update as accounts change.
+  relatedAccountIds String[] @map("related_account_ids")
+  details           Json     // detector-specific evidence, e.g. { deviceId, sessionCount } or { fieldA, fieldB, editDistance }
+
+  status RiskFlagStatus @default(open)
+
+  // SLA fields, pattern adapted from a prior project's trust-and-safety incident queue — gives
+  // the review queue an actual due date, not just an unordered list of open flags.
+  firstResponseDueAt DateTime? @map("first_response_due_at")
+  resolutionDueAt    DateTime? @map("resolution_due_at")
+
+  resolvedByAccountId String?   @map("resolved_by_account_id") // an admin (Credential.adminRole)
+  resolvedAt           DateTime? @map("resolved_at")
+  resolutionNotes       String?   @map("resolution_notes") @db.Text
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([status])
+  @@index([type])
+  @@map("risk_flags")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Notifications (Vol.1.1 §16, Vol.4 §7) — the exact nine mechanics enumerated there; no other
+// notification type may be added without an entry in @wei/contracts' NOTIFICATION_TYPES first
+// (Volume 4 §7's "no notification type is added without a corresponding entry... and a pass
+// through the seven filters"). Delivery is in-app only for now — push/email/SMS channels aren't
+// built (no provider wired up), so `Notification` rows are read via the API, not pushed.
+// ─────────────────────────────────────────────────────────────
+
+enum NotificationType {
+  case_update_posted
+  daily_impact_snapshot
+  giving_streak
+  today_priority_case
+  leaderboard_movement
+  milestone_celebration
+  circle_activity
+  weekly_recap
+  category_new_case_alert
+}
+
+model Notification {
+  id        String           @id @default(uuid())
+  accountId String           @map("account_id")
+  account   Account          @relation(fields: [accountId], references: [id])
+  type      NotificationType
+  title     String
+  body      String
+  data      Json? // e.g. { caseId, milestonePct } — enough for a client to deep-link, never PII beyond what the recipient already has access to
+
+  readAt DateTime? @map("read_at")
+
+  createdAt DateTime @default(now()) @map("created_at")
+
+  @@index([accountId, readAt])
+  @@map("notifications")
+}
+
+// One row per (account, type) override. Absence of a row means "use
+// NOTIFICATION_DEFAULT_ENABLED from @wei/contracts" — most accounts never touch their defaults,
+// so this table only grows for people who actually changed a setting (Volume 4 §7: individually
+// toggleable, sane defaults skewed toward fewer).
+model NotificationPreference {
+  id        String           @id @default(uuid())
+  accountId String           @map("account_id")
+  account   Account          @relation(fields: [accountId], references: [id])
+  type      NotificationType
+  enabled   Boolean
+
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  @@unique([accountId, type])
+  @@map("notification_preferences")
+}
+
+// ─────────────────────────────────────────────────────────────
+// Event Store (Vol.3 §3 — append-only, the audit trail everything else projects from)
+// ─────────────────────────────────────────────────────────────
+
+model DomainEvent {
+  id         String   @id @default(uuid())
+  type       String   // e.g. CaseSubmitted, CaseVerified, ContributionMade, DiscoverabilityChanged
+  aggregateType String @map("aggregate_type") // e.g. Case, Account, CoopPool
+  aggregateId   String @map("aggregate_id")
+  payload    Json
+  occurredAt DateTime @default(now()) @map("occurred_at")
+
+  // Append-only: no update/delete path exposed anywhere in the app layer. Enforce with a DB-level
+  // REVOKE UPDATE, DELETE on this table for the application role (see docs/is_discoverable.sql
+  // sibling migration for the RLS/grants pattern).
+  @@index([aggregateType, aggregateId])
+  @@index([type, occurredAt])
+  @@map("domain_events")
+}

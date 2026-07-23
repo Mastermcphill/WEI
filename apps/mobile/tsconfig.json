@@ -1,0 +1,18 @@
+{
+  // Extends Expo's own base config, not the monorepo's tsconfig.base.json — deliberately.
+  // React Native's Metro bundler needs RN-specific module resolution and JSX settings that
+  // conflict with the web-oriented CommonJS config the other three workspaces share.
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {
+    "strict": true,
+    // expo/tsconfig.base defaults to classic "node" resolution, which predates package.json
+    // "exports" maps — @wei/ui's "./native" subpath (and its optional react-native-svg peer
+    // dependency) needs "bundler" resolution to be found at all, matching how Metro actually
+    // resolves it at runtime.
+    "moduleResolution": "bundler",
+    "paths": {
+      "@/*": ["./*"]
+    }
+  },
+  "include": ["**/*.ts", "**/*.tsx", ".expo/types/**/*.ts", "expo-env.d.ts"]
+}
